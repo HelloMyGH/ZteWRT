@@ -1,34 +1,52 @@
 name: Build ZWRT G7615AV5 Firmware
 
 # 手动触发: Actions -> Build ZWRT G7615AV5 Firmware -> Run workflow
+# 参考 fxfall/ZWRT issue #269 的轻量构建仓库方案:
+#   - 仓库只保存 configs/ 与本工作流, 源码由 CI 现场克隆
+#   - ccache + dl 双缓存, 二次编译大幅提速
+#   - 编译产物自动发布到 GitHub Releases
 on:
   workflow_dispatch:
+    inputs:
+      config_file:
+        description: "配置文件路径"
+        required: true
+        default: "configs/g7615av5.config"
+      enable_ccache:
+        description: "启用 ccache + dl 缓存加速（首次建缓存，后续编译大幅提速）"
+        type: boolean
+        default: true
+      all_kmods:
+        description: "同时编译全部 kmod 模块并打包（适合自建 kmod 源）"
+        type: boolean
+        default: false
+  # 如需每周自动同步 fxfall/ZWRT 最新代码并发布，取消下面两行注释：
+  # schedule:
+  #   - cron: "0 20 * * 0"
 
 permissions:
-  contents: read
-
-concurrency:
-  group: zwrt-build-g7615av5-${{ github.ref }}
-  cancel-in-progress: false
+  contents: write
 
 jobs:
   build:
     name: Build zte_g7615av5 (ZTE ZX279133)
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
-
+    timeout-minutes: 300
     env:
+      # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      # 限制 ccache 容量上限，避免超出 GitHub 仓库免费 10 GB 缓存总额
+      CCACHE_MAXSIZE: 4G
       # 编译机型: ZTE ZXHN G7615AV5 (FTTR Wi-Fi 6 主网关, Combo PON)
       DEVICE_PROFILE: zte_g7615av5
+      # bin/targets 下的产物子目录
+      ARTIFACT_DIR: zte/zx279133
 
     steps:
-      # 固定拉取上游源码仓库 fxfall/ZWRT 的 next 分支, 与触发本工作流的 fork/分支无关
-      - name: Checkout ZWRT source (fxfall/ZWRT next)
+      - name: Checkout config repo
         uses: actions/checkout@v4
-        with:
-          repository: fxfall/ZWRT
-          ref: next
-          fetch-depth: 1
+
       # OpenWrt 全量编译约需 20GB 以上磁盘, 先清理 runner 上的无用大目录
       - name: Free disk space
         run: |
@@ -38,114 +56,115 @@ jobs:
           df -h /
 
       # 依赖清单对应 README「编译指南 -> 环境准备」, 并按 Ubuntu 24.04 的包名做了对齐
-      # (libgmp-dev / libgnutls28-dev / genisoimage), 额外补 rsync
+      # (libgmp-dev / libgnutls28-dev / genisoimage), 额外补 ccache / rsync / xsltproc
       - name: Install build dependencies
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ca-certificates clang cmake cpio curl device-tree-compiler ecj fastjar \
+            bzip2 ca-certificates ccache clang cmake cpio curl device-tree-compiler ecj fastjar \
             file flex gawk gettext gcc-multilib g++-multilib git gperf haveged \
             help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev \
             libgmp-dev libgnutls28-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
             libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm lrzsz \
             genisoimage msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
             python3-pip python3-ply python3-docutils python3-pyelftools python3-setuptools \
-            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
-            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time uglifyjs \
+            upx-ucl unzip vim wget xmlto xsltproc xxd zlib1g-dev zstd
           df -h /
 
-      # dl/ 缓存: 源码包下载耗时占比较高, 命中缓存可显著缩短 make download
-      - name: Restore download cache
+      # 固定拉取上游源码仓库 fxfall/ZWRT 的 next 分支, 与本仓库的分支无关
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${DEVICE_PROFILE}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+
+      # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
+      - name: Restore ccache & dl cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
         uses: actions/cache@v4
         with:
-          path: dl
-          key: zwrt-dl-${{ runner.os }}-${{ github.run_id }}
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
           restore-keys: |
-            zwrt-dl-${{ runner.os }}-
+            zwrt-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-
 
-      - name: Update and install feeds
+      - name: Update & install feeds
+        working-directory: zwrt
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      # 机型配置: G7615AV5 继承 zte-xgpon-onu-nand-ubi (raw kernel + shared linux,ubi)
-      # 打开 ramdisk 以额外产出 initramfs-kernel.bin, 便于 TTL/U-Boot 内存启动救援
-      #
-      # 依赖依据:
-      #   luci-app-prism     -> luci-base rpcd ucode ucode-mod-fs
-      #                         kmod-npu-tun(TARGET_zte) kmod-nft-core
-      #                         kmod-nft-tproxy kmod-nft-socket nftables-json
-      #                         ip-full ca-bundle uclient-fetch
-      #   luci-app-flowproxy -> luci-base nftables ip-full iputils-arping
-      #                         curl jsonfilter
-      #   luci-app-lumen     -> luci-base rpcd libopenssl libuci libjson-c
-      #                         nftables-json ca-bundle
-      # 其中 "+xxx" 依赖会被 defconfig 自动 select, 这里显式写出以便核对与回溯。
-      - name: Configure target ${{ env.DEVICE_PROFILE }}
+      # 从本仓库 configs/ 拷入配置; 按开关追加 ccache / all_kmods
+      - name: Apply .config
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/g7615av5.config' }}
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
-          cat > .config <<'EOF'
-          CONFIG_TARGET_zte=y
-          CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615av5=y
-          CONFIG_TARGET_ROOTFS_INITRAMFS=y
-          CONFIG_PACKAGE_luci-app-flowproxy=y
-          CONFIG_PACKAGE_luci-app-lumen=y
-          CONFIG_PACKAGE_luci-app-prism=y
-          CONFIG_PACKAGE_luci-base=y
-          CONFIG_PACKAGE_rpcd=y
-          CONFIG_PACKAGE_ucode=y
-          CONFIG_PACKAGE_ucode-mod-fs=y
-          CONFIG_PACKAGE_kmod-npu-tun=y
-          CONFIG_PACKAGE_kmod-nft-core=y
-          CONFIG_PACKAGE_kmod-nft-tproxy=y
-          CONFIG_PACKAGE_kmod-nft-socket=y
-          CONFIG_PACKAGE_nftables=y
-          CONFIG_PACKAGE_nftables-json=y
-          CONFIG_PACKAGE_ip-full=y
-          CONFIG_PACKAGE_iputils-arping=y
-          CONFIG_PACKAGE_curl=y
-          CONFIG_PACKAGE_jsonfilter=y
-          CONFIG_PACKAGE_libopenssl=y
-          CONFIG_PACKAGE_libuci=y
-          CONFIG_PACKAGE_libjson-c=y
-          CONFIG_PACKAGE_ca-bundle=y
-          CONFIG_PACKAGE_uclient-fetch=y
-          EOF
+          cp "${CONFIG_FILE}" zwrt/.config
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          fi
+          if [ "${ALL_KMODS}" = "true" ]; then
+            echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
+          fi
+          cd zwrt
           make defconfig
           echo "--- 生效的关键配置 ---"
           grep -E '^CONFIG_TARGET_(zte|zte_zx279133_DEVICE)|^CONFIG_TARGET_ROOTFS_INITRAMFS' .config
-          grep -E '^CONFIG_PACKAGE_(luci-app-flowproxy|luci-app-lumen|luci-app-prism|kmod-npu-tun|kmod-nft-core|kmod-nft-tproxy|kmod-nft-socket|nftables|nftables-json|ip-full|iputils-arping|curl|jsonfilter|libopenssl|libuci|libjson-c|ca-bundle|uclient-fetch)=' .config || true
+          grep -E '^CONFIG_PACKAGE_(luci-app-prism|luci-app-flowproxy|luci-app-lumen|kmod-npu-tun|kmod-nft-core|kmod-nft-tproxy|kmod-nft-socket|nftables|nftables-json|ip-full|iputils-arping)=y' .config || true
           # 机型/插件被 defconfig 丢弃时立即失败, 避免白跑几小时编译
           grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615av5=y' .config || { echo "ERROR: zte_g7615av5 未生效"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-prism=y' .config || { echo "ERROR: luci-app-prism 未生效"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-flowproxy=y' .config || { echo "ERROR: luci-app-flowproxy 未生效"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-lumen=y' .config || { echo "ERROR: luci-app-lumen 未生效"; exit 1; }
 
-      - name: Download package sources
+      - name: Download sources
+        working-directory: zwrt
         run: |
           make download -j$(nproc) || make download -j1 V=s
+          find dl -size -1024c -exec rm -f {} \;
 
-      - name: Compile firmware
+      - name: Build firmware
+        working-directory: zwrt
+        env:
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
         run: |
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          fi
           make -j$(nproc) || make -j1 V=s
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            echo "===== ccache 命中率统计 ====="
+            CCACHE_DIR="$PWD/.ccache" ccache -s || true
+          fi
 
-      - name: Show build output
-        if: always()
+      - name: Collect artifacts
+        env:
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
-          ls -lh bin/targets/zte/zx279133/ || true
-          echo "--- sha256sums ---"
-          cat bin/targets/zte/zx279133/sha256sums 2>/dev/null || true
+          mkdir -p release
+          find "zwrt/bin/targets/${ARTIFACT_DIR}" -maxdepth 1 -type f -exec cp -v {} release/ \;
+          if [ "${ALL_KMODS}" = "true" ] && [ -d "zwrt/bin/targets/${ARTIFACT_DIR}/packages" ]; then
+            tar -C "zwrt/bin/targets/${ARTIFACT_DIR}" -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
+          fi
+          ls -lh release/
 
-      - name: Upload firmware artifacts
-        uses: actions/upload-artifact@v4
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: zwrt-g7615av5-${{ github.run_number }}
-          path: |
-            bin/targets/zte/zx279133/*.bin
-            bin/targets/zte/zx279133/*.itb
-            bin/targets/zte/zx279133/*.manifest
-            bin/targets/zte/zx279133/sha256sums
-            bin/targets/zte/zx279133/profiles.json
-          if-no-files-found: error
-          retention-days: 30
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - Device: `${{ env.DEVICE_PROFILE }}`
+            - Config: `${{ inputs.config_file || 'configs/g7615av5.config' }}`
+          files: release/*
