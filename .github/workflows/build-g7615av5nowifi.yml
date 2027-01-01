@@ -192,7 +192,7 @@ jobs:
           src, dst = Path(sys.argv[1]), Path(sys.argv[2])
           want, got = src.read_text(), dst.read_text()
 
-          devs = re.findall(r'^CONFIG_TARGET_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_-]+=y$', want, re.M)
+          devs = re.findall(r'^(CONFIG_TARGET_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_-]+)=y$', want, re.M)
           if not devs:
               sys.exit('ERROR: 配置文件未指定机型(CONFIG_TARGET_*_DEVICE_*=y)')
 
